@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from .samples import MANIFEST_BODY, MANIFEST_OBJECT, SAMPLES, TOTAL_HTTP1_WIRE_BYTES, TOTAL_RAW_FIELD_BYTES
 from .qpack_engine import Session
 from .scenarios import run_comparison
+from .tail_routes import router as tail_router
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -25,6 +26,7 @@ app = FastAPI(
     version="1.0.0",
 )
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(tail_router)
 
 _sessions: dict[str, Session] = {}
 _sessions_lock = threading.Lock()
@@ -172,3 +174,9 @@ def compare(caps: str = "0,1,2,3,4", script: Literal["encoder_hold", "feedback_h
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/tail")
+def tail_index() -> FileResponse:
+    """HTTP/3 trailer + Content-Digest two-section drill page."""
+    return FileResponse(str(STATIC_DIR / "tail.html"))

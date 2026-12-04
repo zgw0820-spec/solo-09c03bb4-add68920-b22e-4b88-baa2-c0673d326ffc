@@ -1,12 +1,19 @@
 # QPACK 动态表阻塞演练（FastAPI + pylsqpack）
 
 内网制品网关准备启用 HTTP/3 前的本地演练页：用 **FastAPI** 提供网页与 API，
-用 **pylsqpack 1.1.3（ls-qpack）真实完成 QPACK 编解码**，在同一条模拟 QPACK
-连接上发送「带重复长头的下载响应」和「不依赖动态表的清单响应」，可分别扣住/
-放行**编码流**与**解码反馈流**，并按「编码端已收到的确认」计算潜在阻塞流、
-强制执行每轮的阻塞流上限。
+用 **pylsqpack 1.1.3（ls-qpack）真实完成 QPACK 编解码**。本应用现在包含两个演练页：
 
-打开页面（Docker Compose 启动后）：<http://localhost:8080/>
+1. **QPACK 阻塞流演练**（`/`，原始演练，保持不变）：在同一条模拟 QPACK 连接上发送
+   「带重复长头的下载响应」和「不依赖动态表的清单响应」，可分别扣住/放行**编码流**与
+   **解码反馈流**，并按「编码端已收到的确认」计算潜在阻塞流、强制执行每轮的阻塞流上限。
+2. **HTTP/3 尾字段 Content-Digest 演练**（`/tail`，本次新增）：同一下载流上的
+   **响应首部段 + 正文 + 携带 `Content-Digest` 的尾字段段**两段 QPACK 编解码，
+   演示两段阻塞、正文独立送达、逐段 Section Ack 记账与摘要核对，详见第 7 节。
+
+打开页面（Docker Compose 启动后）：
+
+- QPACK 阻塞流演练：<http://localhost:8080/>
+- HTTP/3 尾字段演练：<http://localhost:8080/tail>
 
 ---
 
@@ -148,13 +155,16 @@ cap=0 字面量回退、任意闸门切换下的上限不变量、以及经 Fast
 ```
 qpack-drill/
 ├── app/
-│   ├── main.py          # FastAPI 路由、会话注册表、静态页
-│   ├── qpack_engine.py  # Session：单连接双闸门、调度器、ACK 记账、快照/事件
-│   ├── qpack_wire.py    # 只读 QPACK 线格式解析（反馈指令/头块/编码流）+ 静态表
-│   ├── samples.py       # 固定样例批次（D1-D4 重复长头 + M 清单 + 清单 JSON）
-│   ├── scenarios.py     # 无头剧本与跨上限对比（页面对比表/测试共用）
-│   └── static/          # index.html / styles.css / app.js（原生 JS，无构建）
-├── tests/               # 19 个 unittest 用例
+│   ├── main.py          # FastAPI 路由、会话注册表、静态页（含 /tail 页与 /api/tail 路由）
+│   ├── qpack_engine.py  # 原始演练 Session：单连接双闸门、调度器、ACK 记账、快照/事件
+│   ├── qpack_wire.py    # 只读 QPACK 线格式解析（反馈指令/头块/编码流）+ 静态表（两个演练共用）
+│   ├── samples.py       # 原始固定样例批次（D1-D4 重复长头 + M 清单 + 清单 JSON）
+│   ├── scenarios.py     # 原始无头剧本与跨上限对比（页面对比表/测试共用）
+│   ├── tail_samples.py  # 尾字段演练样例：T1-T3 两段下载流 + M2 清单 + 确定性正文/Content-Digest
+│   ├── tail_engine.py   # 尾字段演练 TailSession：同流两段、两阶段阻塞、逐段 Ack 记账、摘要核对
+│   ├── tail_routes.py   # 尾字段演练 HTTP 路由（/api/tail/*）
+│   └── static/          # index.html/styles.css/app.js（原始页）+ tail.html/tail.css/tail.js（新页，原生 JS）
+├── tests/               # unittest 用例（原始 19 个 + 尾字段 21 个，共 40 个）
 ├── Dockerfile / docker-compose.yml / .dockerignore
 └── requirements.txt / requirements-dev.txt
 ```
@@ -190,14 +200,16 @@ qpack-drill/
 
 已在本工作容器内完成：
 
-- `python -m unittest discover -s tests`：**19/19 通过**（Python 3.11 +
-  pylsqpack 1.1.3 + FastAPI 0.165.1，venv 位于 `qpack-drill/.venv`，已 gitignore）。
+- `python -m unittest discover -s tests`：**40/40 通过**（原始 19 个 + 尾字段演练
+  21 个；Python 3.11 + pylsqpack 1.1.3 + FastAPI 0.165.1，venv 位于
+  `qpack-drill/.venv`，已 gitignore）。
 - 用锁定依赖启动真实 `uvicorn app.main:app`（即 Dockerfile 的 CMD），
-  curl 验证 `/`、`/static/*`、`/api/health`、`/api/samples`、`/api/manifest`、
-  `/api/compare` 均 200；用 httpx 走完建轮→单步→run→闸门→run 的完整 HTTP 流程。
-- 用 jsdom 26 加载真实 `index.html` + `app.js`，以真实会话快照为夹具驱动渲染，
-  **16/16 渲染断言通过、0 个前端运行时错误**（5 张流卡、阻塞/排队徽标、
-  对比表 5 行、15 条日志、hex/解析结构、闸门翻转均正常）；`node --check app.js` 通过。
+  curl 验证 `/`、`/tail`、`/static/*`、`/api/health`、`/api/samples`、
+  `/api/manifest`、`/api/compare`、`/api/tail/samples` 均 200；对两个演练分别用
+  HTTP 走完建轮→单步→run→闸门→run 的完整流程。
+- 用 jsdom 26 分别加载两个页面的真实 HTML + JS，以真实会话快照为夹具驱动渲染：
+  原始页 **16/16**、尾字段页 **26/26** 渲染断言通过、**0 个前端运行时错误**；
+  `node --check app.js`、`node --check tail.js` 均通过。
 - `docker-compose.yml` 经 YAML 解析校验。
 
 **未完成 / 环境限制（如实说明）**：
@@ -212,3 +224,93 @@ qpack-drill/
 3. 演练是**协议语义级本地仿真**（闸门为应用层队列，字节经真实 pylsqpack
    编解码），不包含真实 QUIC/HTTP/3 网络栈、丢包/乱序与时延；闸门的扣住/
    放行等价于对 QPACK 控制流的人为延迟/扣留，足以演示阻塞机理与接续过程。
+
+---
+
+## 7. HTTP/3 尾字段 Content-Digest 演练（`/tail`，本次新增）
+
+构建机收完制品正文后，还要等 HTTP/3 尾字段才能核对摘要。本演练在同一模拟
+HTTP/3 连接上，用 **pylsqpack 对同一下载流的两个 QPACK 首部段（响应首部 +
+尾字段）真实编解码**，尾字段携带 RFC 9530 的 `Content-Digest`。
+
+### 7.1 固定样例（`app/tail_samples.py`，每轮同一批）
+
+| 流 | stream id | 结构 | 说明 |
+|---|---|---|---|
+| T1 下载 | 1 | 首部段 + 正文(4×512B) + 尾字段段 | 长头首次出现：两段都是自包含字面量块，预热动态表 |
+| T2 下载 | 3 | 首部段 + 正文 + 尾字段段 | 重复下载：**首尾两段都引用动态表**（cap≥2 时头块仅 8B/4B） |
+| T3 下载 | 5 | 首部段 + 正文 + 尾字段段 | 重复下载；cap≥3 时首部段也是动态引用 |
+| M2 清单 | 7 | 仅首部段 | 4 个短头，静态表可解，下载流阻塞期间照常解码 |
+
+- 正文是确定性的 2048 B（4 块 × 512 B），引擎逐块「接收」并实时累计 SHA-256。
+- 尾字段两个字段：`content-digest: sha-256=:<base64url 无填充>:`（正文 SHA-256
+  的 RFC 9530 编码）与 `x-artifact-sha256`（同一摘要的 hex）。
+- 实测（cap=2，闸门全放行收敛后）：T2 首部块 **8B** + 尾字段块 **4B**，对应
+  编码流表更新 154B/115B；全批头块 314B、表更新 269B、容量设置 3B、反馈 4B
+  （T2 两段各一个 Section Ack）。cap=0 时全部回退自包含字面量块（头块 850B、
+  无反馈、无阻塞）。
+
+### 7.2 关键语义（全部由真实 pylsqpack 行为驱动，不是模拟结论）
+
+- **同流两段、两阶段阻塞**：pylsqpack 对每条流同时只保留**一个待解块**——尾字段
+  块在首部段仍 `StreamBlocked` 时喂入会得到
+  `a header block for stream N already exists`。引擎因此把尾字段块排队，等首部
+  续解后再喂；此时尾字段自己的表更新若仍被扣，会再次 `StreamBlocked`，形成
+  「首部阻塞 → 首部续解 → 尾字段阻塞 → 尾字段续解」的两阶段过程，页面可见。
+- **正文与首部解码解耦**：首部卡住时，正文分块照常逐块送达并累计哈希；正文可
+  先收齐，但摘要核对必须等尾字段解出（此时显示「待校验」）。
+- **一个流最多占一个阻塞流名额**：首部段与尾字段段是同一条流的两段，控制器按
+  **流（sid）去重**计名额，无论该流有多少段未确认；`slot_usage = |占用名额的流集合|`。
+- **按收到的 Section Ack 逐段记账**：每段解出都产生自己的 Section Ack（同流两段
+  在线上是两个相同 stream id 的 Ack，如 `83 83`）；记账键是 `(sid, 段类型)`，
+  **首部的确认绝不会算给尾字段**。一条流只有在它所有动态段的 Ack 都送达后才释放
+  那一个名额。
+- **扣反馈不妨碍尾字段解码**：反馈闸门只扣留 Ack 的回送；尾字段段在接收端照常
+  解出、摘要照常核对，只是名额不释放、后续动态流可能在编码端等名额。
+- **ls-qpack 真实库内预算**：库自身也按 `blocked_streams` 维护风险流计数，cap=2
+  时 T2 的两段已占满库内两个风险名额，T3 因此被库编码成自包含块；cap=3 时 T2、T3
+  两条不同流的首部段才同时是动态引用。控制器的按流名额与库行为在各 cap 下一致，
+  测试以真实字节（独立预言机 `Decoder` 抛 `StreamBlocked` 与否）为准。
+
+### 7.3 三种故障注入（建轮可选，用于验证核对结论）
+
+| 模式 | 行为 | 结论 |
+|---|---|---|
+| `body` | 翻转正文第一块一个字节 | 正文收齐但实算摘要 ≠ 尾字段声明 → **摘要不符报错** |
+| `digest` | 篡改尾字段 Content-Digest 一个字符（QPACK 编解码仍忠实） | **摘要不符报错** |
+| `missing_trailer` | 尾字段在网络中丢失 | 正文收齐但无摘要可比 → 永久**待校验/缺尾字段**，绝不误判通过 |
+
+通过条件严格为：**正文全部收齐 且 解出的 Content-Digest 与正文实算 SHA-256 一致**。
+
+### 7.4 页面与 API
+
+页面 `/tail`：样例说明、cap（0–3）、两个闸门、故障注入分段按钮、单步/自动/
+🎬引导演示；每条流卡片分「首部段 / 正文进度条+分块点+运行哈希 / 尾字段段」三层，
+展示两段各自的发送、阻塞、解码、Ack 与 hex/QPACK 结构；侧栏是逐流核对结论与
+逐段 Ack 记账表；时间线带通道着色。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tail/samples` | 尾字段演练样例定义、正文与摘要基数 |
+| POST | `/api/tail/sessions` | 建轮 `{cap, hold_encoder, hold_feedback, tamper?}` |
+| GET | `/api/tail/sessions/{id}` | 完整快照（两段、正文、Ack 台账、事件、核对结论） |
+| POST | `/api/tail/sessions/{id}/gate` | `{channel:"encoder"\|"feedback", held}` |
+| POST | `/api/tail/sessions/{id}/step` | 单步推进一个调度迭代 |
+| POST | `/api/tail/sessions/{id}/run` | 推进到 settled/done |
+
+### 7.5 与原始演练的关系
+
+原始 QPACK 阻塞流演练（`/`、`/api/sessions`、`/api/compare`、`qpack_engine.py`
+等）**完全保持原样**，其 19 个测试仍全部通过；新演练是独立的
+`tail_*.py` 模块与 `/api/tail`、`/tail` 路由，仅复用 `qpack_wire.py` 的只读线格式
+解析器与静态表，并在 `main.py` 注册路由、在首页顶部加入口链接。Docker Compose
+启动方式不变（仍 `docker compose up --build`，同端口 8080）。
+
+### 7.6 尾字段演练测试覆盖（`tests/test_tail_engine.py`、`tests/test_tail_api.py`，21 个）
+
+样例摘要一致性、首部卡住时正文收齐且清单照常解码、放行后两段续解且逐段 Ack
+顺序正确（首部 Ack 先于尾字段 Ack）、两阶段阻塞事件、同流两段共用一个名额
+（cap=1 峰值恒为 1；cap=3 两条不同流各占一个）、首部 Ack 不会提前释放名额、
+扣反馈不影响尾字段解码与摘要核对、cap=0 全字面量无阻塞、三种故障注入的结论、
+任意闸门切换下名额不超 cap 的不变量，以及经 FastAPI TestClient 的完整 HTTP 流程
+与 404/422 错误路径。
